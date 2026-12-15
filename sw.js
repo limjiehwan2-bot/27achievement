@@ -1,5 +1,5 @@
 // 오프라인 지원: 앱 셸을 캐시하고, 캐시를 먼저 보여준 뒤 백그라운드에서 갱신합니다.
-const CACHE = 'achv-v1';
+const CACHE = 'achv-v2';
 const ASSETS = [
   './', './index.html', './style.css', './app.js', './manifest.webmanifest',
   './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png'

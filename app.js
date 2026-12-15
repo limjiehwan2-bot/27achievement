@@ -41,6 +41,67 @@ function save() {
 }
 const getGoal = id => S.goals.find(g => g.id === id);
 const yearGoals = () => S.goals.filter(g => g.year === S.year);
+const photosOf = g => (g.photos = g.photos || []);
+const photosSorted = g => [...photosOf(g)].sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
+
+/* ---------- 사진 저장소 (IndexedDB) ----------
+   사진은 용량이 커서 localStorage 대신 IndexedDB 에 저장합니다.
+   key: 사진 id (원본 압축본), `${id}:t` (썸네일) */
+const DB = (() => {
+  let p;
+  const open = () => p || (p = new Promise((res, rej) => {
+    const r = indexedDB.open('achv-photos', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('p');
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  }));
+  const tx = (mode, fn) => open().then(db => new Promise((res, rej) => {
+    const t = db.transaction('p', mode), rq = fn(t.objectStore('p'));
+    t.oncomplete = () => res(rq && rq.result);
+    t.onerror = t.onabort = () => rej(t.error);
+  }));
+  return {
+    put: (k, b) => tx('readwrite', s => s.put(b, k)),
+    get: k => tx('readonly', s => s.get(k)),
+    del: k => tx('readwrite', s => s.delete(k)),
+    clear: () => tx('readwrite', s => s.clear()),
+    all: () => open().then(db => new Promise(res => {
+      const out = {}, t = db.transaction('p'), rq = t.objectStore('p').openCursor();
+      rq.onsuccess = () => { const c = rq.result; if (c) { out[c.key] = c.value; c.continue(); } };
+      t.oncomplete = () => res(out);
+      t.onerror = () => res(out);
+    })),
+  };
+})();
+const urlCache = {};
+function hydratePhotos(root = document) {
+  root.querySelectorAll('img[data-photo]').forEach(async img => {
+    const key = img.dataset.photo;
+    if (!key) return;
+    if (!urlCache[key]) urlCache[key] = DB.get(key).then(b => (b ? URL.createObjectURL(b) : '')).catch(() => '');
+    const u = await urlCache[key];
+    if (img.dataset.photo !== key) return;
+    if (u) img.src = u; else { img.removeAttribute('src'); img.alt = '사진을 불러오지 못했어요'; }
+  });
+}
+async function dropPhoto(id) {
+  for (const k of [id, id + ':t']) {
+    try { await DB.del(k); } catch (e) { /* 무시 */ }
+    if (urlCache[k]) { urlCache[k].then(u => u && URL.revokeObjectURL(u)); delete urlCache[k]; }
+  }
+}
+// 사진을 줄여서 JPEG 로 저장: 너무 큰 원본(수 MB)이 저장 공간을 잡아먹지 않도록 한다
+async function shrinkImage(file, max, quality) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('decode')); i.src = url; });
+    const r = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+    const cv = document.createElement('canvas');
+    cv.width = Math.round(img.naturalWidth * r); cv.height = Math.round(img.naturalHeight * r);
+    cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+    return await new Promise((res, rej) => cv.toBlob(b => (b ? res(b) : rej(new Error('encode'))), 'image/jpeg', quality));
+  } finally { URL.revokeObjectURL(url); }
+}
 
 /* ---------- 목표 진행률 ---------- */
 function prog(g) {
@@ -49,7 +110,7 @@ function prog(g) {
     case 'books': return g.target > 0 ? Math.min(1, g.books.filter(b => b.finishedAt).length / g.target) : 0;
     case 'running': return g.races.length ? g.races.filter(r => r.done).length / g.races.length : 0;
     case 'cert': return g.steps.length ? g.steps.filter(s => s.done).length / g.steps.length : 0;
-    case 'count': return g.target > 0 ? Math.min(1, countNow(g) / g.target) : 0;
+    case 'count': case 'body': return g.target > 0 ? Math.min(1, countNow(g) / g.target) : 0;
     case 'weight': {
       const span = g.start - g.target;
       if (!span) return 0;
@@ -69,6 +130,7 @@ function progSummary(g) {
     case 'running': return `${g.races.filter(r => r.done).length} / ${g.races.length}개 대회 완주 · ${fmtN(sum(g.logs, l => l.dist))}km`;
     case 'cert': return `${g.steps.filter(s => s.done).length} / ${g.steps.length}단계 통과`;
     case 'count': return `${fmtN(countNow(g))} / ${fmtN(g.target)}${g.unit}`;
+    case 'body': return `운동 ${fmtN(countNow(g))} / ${fmtN(g.target)}${g.unit}${photosOf(g).length ? ` · 사진 ${photosOf(g).length}장` : ''}`;
     case 'weight': return `${fmtN(weightNow(g))}${g.unit} → 목표 ${fmtN(g.target)}${g.unit}`;
     case 'milestone': return `${g.items.filter(i => i.done).length} / ${g.items.length}개 완료`;
   }
@@ -88,7 +150,7 @@ function nextHint(g) {
       const n = g.steps.find(s => !s.done);
       return n ? `📌 다음 단계 · ${esc(n.name)}${n.date ? ' ' + dday(n.date) : ''}` : '모든 단계를 통과했어요';
     }
-    case 'count': {
+    case 'count': case 'body': {
       const rem = Math.max(0, g.target - countNow(g));
       return `앞으로 ${fmtN(rem)}${g.unit} 남았어요`;
     }
@@ -125,6 +187,15 @@ const TEMPLATES = [
     { emoji: '🏃', title: '달리기·마라톤', type: 'running', color: 1, desc: '상반기 하프, 하반기 풀마라톤 + 훈련 기록' },
     { emoji: '🛠️', title: '건설안전기사', type: 'cert', color: 2, desc: '필기·실기 단계와 공부 시간 기록' },
   ] },
+  { cat: '💪 몸만들기 (사진으로 변화 기록)', list: [
+    { emoji: '🍫', title: '복근 만들기', type: 'body', target: 100, unit: '회', step: 1, metric: { name: '허리둘레', unit: 'cm' }, color: 1, desc: '운동 횟수 + 허리둘레 + 변화 사진' },
+    { emoji: '💪', title: '근육 키우기', type: 'body', target: 120, unit: '회', step: 1, metric: { name: '체중', unit: 'kg' }, color: 4, desc: '벌크업 · 근력운동 횟수와 체중 변화' },
+    { emoji: '🔥', title: '체지방 감량', type: 'body', target: 100, unit: '회', step: 1, metric: { name: '체지방률', unit: '%' }, color: 4, desc: '다이어트 운동 + 체지방률 + 전후 사진' },
+    { emoji: '📸', title: '바디프로필 도전', type: 'body', target: 80, unit: '회', step: 1, metric: { name: '체중', unit: 'kg' }, color: 6, desc: '촬영일까지 운동·체중·사진 기록' },
+    { emoji: '🏠', title: '홈트레이닝', type: 'body', target: 150, unit: '회', step: 1, metric: null, color: 3, desc: '집에서 운동한 횟수와 변화 사진' },
+    { emoji: '🧘‍♀️', title: '요가·유연성', type: 'body', target: 100, unit: '회', step: 1, metric: null, color: 2, desc: '스트레칭·요가 횟수와 자세 사진' },
+    { emoji: '🧍', title: '자세 교정', type: 'body', target: 100, unit: '일', step: 1, metric: null, color: 5, desc: '거북목·굽은 어깨 교정, 자세 사진 비교' },
+  ] },
   { cat: '자기계발', list: [
     { emoji: '🗣️', title: '영어 공부', type: 'count', target: 200, unit: '일', step: 1, color: 0, desc: '공부한 날 200일 채우기' },
     { emoji: '🎓', title: '온라인 강의 수강', type: 'count', target: 30, unit: '강', step: 1, color: 5, desc: '들은 강의 수 세기' },
@@ -154,15 +225,19 @@ const TEMPLATES = [
     { emoji: '📓', title: '감사일기', type: 'count', target: 200, unit: '일', step: 1, color: 1, desc: '매일 한 줄 감사' },
     { emoji: '🧹', title: '정리정돈', type: 'milestone', color: 7, items: ['옷장 정리', '서류·사진 정리', '중고로 비우기', '책상 미니멀하게'], desc: '집 안 정리 체크리스트' },
   ] },
-  { cat: '직접 만들기', list: [
-    { emoji: '🔢', title: '횟수·수량 목표', type: 'count', target: 10, unit: '회', step: 1, color: 0, custom: true, desc: '무엇이든 세어서 달성' },
-    { emoji: '✅', title: '체크리스트 목표', type: 'milestone', color: 3, items: [], custom: true, desc: '할 일을 하나씩 완료' },
-    { emoji: '📉', title: '수치 목표', type: 'weight', start: 0, target: 0, unit: '', color: 5, custom: true, desc: '체중·기록 등 숫자 변화' },
-  ] },
 ];
 
+// 직접 만들기에서 고를 수 있는 목표 유형
+const CUSTOM_TYPES = [
+  { type: 'count', label: '🔢 횟수 세기', desc: '운동 50회, 독서 모임 12번처럼 쌓아서 달성', defaults: { target: 10, unit: '회', step: 1 } },
+  { type: 'milestone', label: '✅ 체크리스트', desc: '할 일을 하나씩 완료해서 달성', defaults: { items: [] } },
+  { type: 'weight', label: '📉 수치 변화', desc: '체중·기록처럼 시작 값에서 목표 값까지', defaults: { start: '', target: '', unit: 'kg' } },
+  { type: 'body', label: '📸 몸 변화 + 사진', desc: '운동 횟수·측정값·변화 사진을 함께 기록', defaults: { target: 100, unit: '회', step: 1, metric: null } },
+];
+const EMOJI_QUICK = ['🎯', '💪', '🍫', '📚', '🏃', '🧘', '💰', '✈️', '🎸', '🎨', '🌱', '🏆', '🍳', '🐶', '🧠', '✍️'];
+
 function makeGoal(t, over = {}) {
-  const g = { id: uid(), year: S.year, type: t.type, title: t.title, emoji: t.emoji, color: t.color ?? 0, created: todayStr(), doneAt: null, forceDone: false };
+  const g = { id: uid(), year: S.year, type: t.type, title: t.title, emoji: t.emoji, color: t.color ?? 0, created: todayStr(), doneAt: null, forceDone: false, photos: [] };
   switch (t.type) {
     case 'books': g.target = t.target || 12; g.books = []; break;
     case 'running':
@@ -174,6 +249,7 @@ function makeGoal(t, over = {}) {
       break;
     case 'cert': g.steps = DEFAULT_STEPS.map(name => ({ id: uid(), name, date: '', done: false })); g.study = []; break;
     case 'count': g.target = t.target || 10; g.unit = t.unit || '회'; g.step = t.step || 1; g.logs = []; break;
+    case 'body': g.target = t.target || 100; g.unit = t.unit || '회'; g.step = t.step || 1; g.logs = []; g.meas = []; g.metric = t.metric || null; break;
     case 'weight': g.start = t.start || 0; g.target = t.target || 0; g.unit = t.unit || ''; g.logs = []; break;
     case 'milestone': g.items = (t.items || []).map(text => ({ id: uid(), text, done: false })); break;
   }
@@ -227,6 +303,7 @@ function openSheet({ title, body, submit = '저장', onSubmit, onMount, extra = 
   root.classList.add('open');
   fitOverlay();
   if (onMount) onMount(form);
+  hydratePhotos(form);
   return form;
 }
 function closeSheet() {
@@ -404,11 +481,11 @@ function viewSettings() {
     <h1 class="headline">설정</h1>
     <div class="set-title">데이터 백업</div>
     <div class="set-group">
-      <button class="row-item" data-act="export"><span>📤</span><div class="grow"><b>백업 파일 내보내기</b><small>파일 앱·메일 등으로 저장</small></div><span class="chev">›</span></button>
-      <button class="row-item" data-act="copy"><span>📋</span><div class="grow"><b>백업 내용 복사</b><small>메모 앱 등에 붙여넣어 보관</small></div><span class="chev">›</span></button>
+      <button class="row-item" data-act="export"><span>📤</span><div class="grow"><b>백업 파일 내보내기</b><small>사진 포함 · 파일 앱·메일 등으로 저장</small></div><span class="chev">›</span></button>
+      <button class="row-item" data-act="copy"><span>📋</span><div class="grow"><b>백업 내용 복사</b><small>사진 제외 · 메모 앱 등에 붙여넣어 보관</small></div><span class="chev">›</span></button>
       <button class="row-item" data-act="import"><span>📥</span><div class="grow"><b>백업 가져오기</b><small>파일 또는 복사한 내용으로 복원</small></div><span class="chev">›</span></button>
     </div>
-    <p class="note">데이터는 이 기기 안에만 저장돼요. 기기를 바꾸거나 앱을 삭제하기 전에 꼭 백업해 두세요. (현재 목표 ${n}개)</p>
+    <p class="note">데이터와 사진은 이 기기 안에만 저장돼요. 기기를 바꾸거나 앱을 삭제하기 전에 꼭 백업해 두세요. 사진까지 옮기려면 "백업 파일 내보내기"를 사용하세요. (현재 목표 ${n}개 · 사진 ${sum(S.goals, g => photosOf(g).length)}장)</p>
     <div class="set-title">홈 화면에 추가</div>
     <div class="card"><p style="font-size:15px;line-height:1.7">① iPhone <b>Safari</b>로 이 페이지를 열어요<br>② 하단 <b>공유 버튼(□↑)</b>을 눌러요<br>③ <b>"홈 화면에 추가"</b>를 선택해요<br>④ 이제 앱처럼 전체 화면, 오프라인에서도 쓸 수 있어요</p></div>
     <div class="set-title">기타</div>
@@ -433,7 +510,10 @@ function viewDetail(g) {
     case 'count': body = detailCount(g); break;
     case 'weight': body = detailWeight(g); break;
     case 'milestone': body = detailMilestone(g); break;
+    case 'body': body = detailBody(g); break;
   }
+  // 몸 변화 목표는 사진이 본문 중간에 들어가고, 나머지 목표는 맨 아래에 선택 사항으로 붙는다
+  if (g.type !== 'body') body += photoSection(g, true);
   return `<main class="page no-tab">${topbar(g)}${body}</main>`;
 }
 
@@ -664,16 +744,142 @@ function detailWeight(g) {
 }
 function weightChart(g) {
   const pts = [{ d: g.created, v: g.start }, ...[...g.logs].sort((a, b) => a.date.localeCompare(b.date)).map(l => ({ d: l.date, v: l.value }))];
-  const vals = pts.map(p => p.v).concat(g.target), min = Math.min(...vals), max = Math.max(...vals), rng = max - min || 1;
+  return lineChart(pts, g.target, g.unit, '변화 그래프');
+}
+// 값의 변화를 꺾은선으로 보여주는 공통 차트 (target 이 있으면 점선으로 표시)
+function lineChart(pts, target, unit, title) {
+  const vals = pts.map(p => p.v).concat(target ?? []), min = Math.min(...vals), max = Math.max(...vals), rng = max - min || 1;
   const W = 300, H = 110, px = 10, py = 14;
   const x = i => pts.length === 1 ? W / 2 : px + i * (W - 2 * px) / (pts.length - 1);
   const y = v => H - py - (v - min) / rng * (H - 2 * py);
   const line = pts.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.v).toFixed(1)}`).join(' ');
-  return `<div class="card"><div class="chart-title"><b>변화 그래프</b><small>점선 = 목표 ${fmtN(g.target)}${esc(g.unit)}</small></div>
-    <svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="수치 변화 그래프">
-      <line x1="0" x2="${W}" y1="${y(g.target)}" y2="${y(g.target)}" stroke="#03b26c" stroke-width="1.5" stroke-dasharray="4 4"/>
+  return `<div class="card"><div class="chart-title"><b>${esc(title)}</b><small>${target != null ? `점선 = 목표 ${fmtN(target)}${esc(unit)}` : `${fmtD(pts[0].d)} ~ ${fmtD(pts[pts.length - 1].d)}`}</small></div>
+    <svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(title)}">
+      ${target != null ? `<line x1="0" x2="${W}" y1="${y(target)}" y2="${y(target)}" stroke="#03b26c" stroke-width="1.5" stroke-dasharray="4 4"/>` : ''}
       <path d="${line}" fill="none" stroke="var(--blue)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
       ${pts.map((p, i) => `<circle cx="${x(i)}" cy="${y(p.v)}" r="3.5" fill="var(--blue)"/>`).join('')}</svg></div>`;
+}
+
+/* ----- 몸 변화 (운동 횟수 + 측정값 + 사진) ----- */
+function detailBody(g) {
+  const cur = countNow(g), rem = Math.max(0, g.target - cur);
+  const mv = Array(12).fill(0); g.logs.forEach(l => { mv[monthOf(l.date)] += l.amount; });
+  const logs = sortedLogs(g.logs), meas = [...g.meas].sort((a, b) => a.date.localeCompare(b.date)), m = g.metric;
+  const mFirst = meas[0], mLast = meas[meas.length - 1];
+  const mdiff = meas.length > 1 ? mLast.value - mFirst.value : null;
+  const weekCnt = g.logs.filter(l => { const n = daysBetween(l.date, todayStr()); return n >= 0 && n <= 6; }).length;
+  return `${hero(g, `${fmtN(cur)}<small>/ ${fmtN(g.target)}${esc(g.unit)}</small>`, rem ? `${fmtN(rem)}${esc(g.unit)} 더 하면 목표 달성이에요` : '목표 운동량을 모두 채웠어요!')}
+    <div class="stats">${stat('남은 양', fmtN(rem), g.unit)}${stat('최근 7일', weekCnt, '번')}${stat('변화 사진', photosOf(g).length, '장')}</div>
+    <div class="card"><div class="actions" style="margin:0"><button class="btn primary flex1" style="height:50px;font-size:16px" data-act="count-quick" data-id="${g.id}">💪 오늘 운동 ${fmtN(g.step)}${esc(g.unit)} 기록</button><button class="btn weak" style="height:50px" data-act="log-add" data-k="count" data-id="${g.id}">직접 입력</button></div></div>
+    ${photoSection(g)}
+    ${m ? `${section(`${esc(m.name)} 변화`, `<button class="link-btn" data-act="log-add" data-k="meas" data-id="${g.id}">+ 측정 기록</button>`)}
+      ${meas.length ? `<div class="stats" style="grid-template-columns:repeat(2,1fr)">${stat('처음', fmtN(mFirst.value), m.unit)}${stat('최근', fmtN(mLast.value), m.unit)}</div>
+        ${meas.length > 1 ? `<div class="insight">${esc(m.name)}이(가) ${fmtD(mFirst.date)}보다 <b>${mdiff > 0 ? '+' : ''}${fmtN(mdiff)}${esc(m.unit)}</b> 변했어요</div>${lineChart(meas.map(x => ({ d: x.date, v: x.value })), null, m.unit, `${m.name} 그래프`)}` : ''}
+        <div class="list">${[...meas].reverse().slice(0, 10).map(l => `<button class="row-item" data-act="log-edit" data-k="meas" data-id="${g.id}" data-l="${l.id}"><div class="grow"><b>${fmtN(l.value)}${esc(m.unit)}</b><small>${fmtD(l.date)}</small></div><span class="chev">›</span></button>`).join('')}</div>`
+        : `<div class="card empty-goal" style="padding:28px 20px"><p>${esc(m.name)}을(를) 재서 기록하면 변화가 그래프로 보여요</p><button class="btn weak" data-act="log-add" data-k="meas" data-id="${g.id}">+ 첫 측정 기록</button></div>`}` : ''}
+    ${monthChart(mv.map(v => Math.round(v * 10) / 10), '월별 운동', `단위: ${esc(g.unit)}`)}
+    ${section('운동 기록')}
+    ${logs.length ? `<div class="list">${logs.slice(0, 40).map(l => `<button class="row-item" data-act="log-edit" data-k="count" data-id="${g.id}" data-l="${l.id}"><div class="grow"><b>+${fmtN(l.amount)}${esc(g.unit)}</b><small>${fmtD(l.date)}${l.memo ? ' · ' + esc(l.memo) : ''}</small></div><span class="chev">›</span></button>`).join('')}</div>` : '<div class="card empty-goal" style="padding:28px 20px"><p>운동한 날 위 버튼으로 기록해 보세요</p></div>'}`;
+}
+
+/* ----- 변화 사진 (모든 목표에서 사용 가능) ----- */
+function phImg(p, thumb = true) { return `<img data-photo="${p.id}${thumb ? ':t' : ''}" alt="${fmtDY(p.date)} 사진" loading="lazy">`; }
+function photoSection(g, optional = false) {
+  const ps = photosSorted(g);
+  const title = optional ? '📷 변화 사진' : '📷 변화 사진';
+  const addBtn = `<button class="link-btn" data-act="photo-add" data-id="${g.id}">+ 사진 추가</button>`;
+  if (!ps.length) {
+    return `${section(title, optional ? '' : addBtn)}<div class="card empty-goal" style="padding:${optional ? 22 : 28}px 20px"><div class="big" style="font-size:34px">📷</div><p>${optional ? '원하면 사진으로도 과정을 남겨 보세요' : '사진을 올려 변화를 눈으로 확인해 보세요<br>(첫 사진이 "비포" 가 돼요)'}</p><button class="btn weak" data-act="photo-add" data-id="${g.id}">+ 첫 사진 올리기</button></div>`;
+  }
+  const first = ps[0], last = ps[ps.length - 1];
+  return `${section(title, `${addBtn}`)}
+    ${ps.length > 1 ? `<div class="card">
+      <div class="ba"><button class="ba-cell" data-act="photo-view" data-id="${g.id}" data-p="${first.id}">${phImg(first, false)}<span class="tag">BEFORE · ${fmtD(first.date)}</span></button>
+        <button class="ba-cell" data-act="photo-view" data-id="${g.id}" data-p="${last.id}">${phImg(last, false)}<span class="tag now">NOW · ${fmtD(last.date)}</span></button></div>
+      <div class="ba-foot"><b>${Math.max(0, daysBetween(first.date, last.date))}일</b>의 변화 <button class="btn primary" style="margin-left:auto" data-act="photo-compare" data-id="${g.id}">⇄ 슬라이더로 비교</button></div></div>` : ''}
+    <div class="photo-grid">${ps.map(p => `<button class="ph" data-act="photo-view" data-id="${g.id}" data-p="${p.id}">${phImg(p)}<span>${fmtD(p.date)}</span>${p.memo ? '<i>📝</i>' : ''}</button>`).join('')}
+      <button class="ph add" data-act="photo-add" data-id="${g.id}" aria-label="사진 추가"><b>+</b></button></div>`;
+}
+function photoAddSheet(gid) {
+  const g = getGoal(gid);
+  let blobs = [], thumbs = [], busy = false;
+  openSheet({
+    title: '변화 사진 추가',
+    body: `<button type="button" class="drop" data-pick><span class="big">📷</span><b>사진 선택 · 촬영</b><small>여러 장을 한꺼번에 고를 수 있어요</small><div class="prev" data-prev></div></button>
+      <input type="file" accept="image/*" multiple hidden data-file>
+      ${F('촬영 날짜', 'date', { type: 'date', value: todayStr(), req: 1 })}
+      ${F('메모 (선택)', 'memo', { ph: '예) 4주차, 아침 공복', len: 60 })}
+      <p class="hint">사진은 이 기기 안에만 저장되고, 저장 공간을 아끼려고 자동으로 줄여서 보관해요.</p>`,
+    submit: '저장',
+    onMount: f => {
+      const inp = f.querySelector('[data-file]'), prev = f.querySelector('[data-prev]');
+      f.querySelector('[data-pick]').addEventListener('click', () => inp.click());
+      inp.addEventListener('change', async () => {
+        const files = [...inp.files]; if (!files.length) return;
+        busy = true; prev.innerHTML = '<small>처리 중…</small>'; blobs = []; thumbs = [];
+        try {
+          for (const file of files) { blobs.push(await shrinkImage(file, 1280, 0.82)); thumbs.push(await shrinkImage(file, 360, 0.75)); }
+          prev.innerHTML = thumbs.slice(0, 4).map(b => `<img src="${URL.createObjectURL(b)}" alt="선택한 사진">`).join('') + (thumbs.length > 4 ? `<em>+${thumbs.length - 4}</em>` : '');
+        } catch (e) { blobs = []; thumbs = []; prev.innerHTML = ''; toast('사진을 읽지 못했어요. 다른 사진을 선택해 주세요'); }
+        busy = false;
+      });
+    },
+    onSubmit: d => {
+      if (busy) { toast('사진을 처리하는 중이에요'); return false; }
+      if (!blobs.length) { toast('사진을 선택해 주세요'); return false; }
+      const entries = blobs.map((b, i) => ({ id: uid(), date: d.date, memo: d.memo.trim(), b, t: thumbs[i] }));
+      Promise.all(entries.flatMap(e => [DB.put(e.id, e.b), DB.put(e.id + ':t', e.t)])).then(() => {
+        entries.forEach(e => photosOf(g).push({ id: e.id, date: e.date, memo: e.memo }));
+        commit(g); toast(`사진 ${entries.length}장을 저장했어요`);
+      }).catch(() => toast('사진 저장에 실패했어요. 저장 공간을 확인해 주세요'));
+    },
+  });
+}
+function photoViewSheet(gid, pid) {
+  const g = getGoal(gid), p = photosOf(g).find(x => x.id === pid);
+  if (!p) return;
+  const ps = photosSorted(g), i = ps.findIndex(x => x.id === pid), first = ps[0];
+  openSheet({
+    title: i === 0 ? '비포 사진' : `${fmtDY(p.date)} 사진`,
+    body: `<div class="viewer">${phImg(p, false)}</div>
+      <p class="hint" style="text-align:center">${i === 0 ? '시작 사진' : `시작보다 ${daysBetween(first.date, p.date)}일 뒤`} · 총 ${ps.length}장 중 ${i + 1}번째</p>
+      ${F('날짜', 'date', { type: 'date', value: p.date, req: 1 })}${F('메모', 'memo', { value: p.memo, ph: '선택', len: 60 })}`,
+    submit: '저장',
+    extra: '<button type="button" class="btn lg danger sub" data-del>삭제</button>',
+    onMount: f => f.querySelector('[data-del]').addEventListener('click', () => confirmBox('사진 삭제', '이 사진을 삭제할까요?\n삭제하면 되돌릴 수 없어요.', '삭제', () => { g.photos = photosOf(g).filter(x => x.id !== pid); dropPhoto(pid); commit(g); })),
+    onSubmit: d => { p.date = d.date; p.memo = d.memo.trim(); commit(g); },
+  });
+}
+function photoCompareSheet(gid) {
+  const g = getGoal(gid), ps = photosSorted(g);
+  if (ps.length < 2) { toast('사진이 2장 이상 있어야 비교할 수 있어요'); return; }
+  const opt = (sel) => ps.map(p => `<option value="${p.id}"${p.id === sel ? ' selected' : ''}>${fmtDY(p.date)}${p.memo ? ' · ' + esc(p.memo.slice(0, 6)) : ''}</option>`).join('');
+  openSheet({
+    title: '변화 비교', submit: null,
+    body: `<div class="cmp" data-cmp>
+        <img data-photo="${ps[ps.length - 1].id}" data-role="after" alt="이후 사진">
+        <div class="top" data-top><img data-photo="${ps[0].id}" data-role="before" alt="이전 사진"></div>
+        <span class="tag l" data-tl>BEFORE</span><span class="tag r" data-tr>AFTER</span>
+        <div class="line" data-line><i>⇄</i></div>
+        <input type="range" min="0" max="100" value="50" aria-label="전후 비교 슬라이더" data-range>
+      </div>
+      <div class="field-row cmp-sel"><label class="field"><span>이전 (왼쪽)</span><select data-sel="before">${opt(ps[0].id)}</select></label><label class="field"><span>이후 (오른쪽)</span><select data-sel="after">${opt(ps[ps.length - 1].id)}</select></label></div>
+      <p class="hint" data-gap style="text-align:center;margin-top:12px"></p>`,
+    onMount: f => {
+      const range = f.querySelector('[data-range]'), top = f.querySelector('[data-top]'), line = f.querySelector('[data-line]');
+      const upd = () => { const v = +range.value; top.style.clipPath = `inset(0 ${100 - v}% 0 0)`; line.style.left = v + '%'; };
+      const gap = () => {
+        const a = ps.find(p => p.id === f.querySelector('[data-sel=before]').value), b = ps.find(p => p.id === f.querySelector('[data-sel=after]').value);
+        f.querySelector('[data-gap]').textContent = `${fmtDY(a.date)} → ${fmtDY(b.date)} · ${Math.abs(daysBetween(a.date, b.date))}일의 변화`;
+        f.querySelector('[data-tl]').textContent = fmtD(a.date); f.querySelector('[data-tr]').textContent = fmtD(b.date);
+      };
+      range.addEventListener('input', upd); upd(); gap();
+      f.querySelectorAll('[data-sel]').forEach(s => s.addEventListener('change', () => {
+        f.querySelector(`img[data-role=${s.dataset.sel}]`).dataset.photo = s.value;
+        hydratePhotos(f); gap();
+      }));
+    },
+  });
 }
 
 /* ----- 체크리스트 ----- */
@@ -715,6 +921,11 @@ const LOGS = {
     form: (g, l) => TF('공부 시간', 't', l ? l.min * 60 : null, 2) + F('날짜', 'date', { type: 'date', value: l?.date || todayStr(), req: 1 }) + F('공부한 내용', 'memo', { value: l?.memo, ph: '예) 산업안전관리론 1~2장', len: 60 }),
     read: d => { const s = readTime(d, 't'); return s > 0 ? { min: Math.round(s / 60), date: d.date, memo: d.memo.trim() } : null; },
   },
+  meas: {
+    key: 'meas', title: '측정 기록',
+    form: (g, l) => NUM(`${esc(g.metric.name)} (${esc(g.metric.unit)})`, 'value', { value: l?.value ?? ([...g.meas].sort((a, b) => b.date.localeCompare(a.date))[0]?.value ?? ''), req: 1 }) + F('날짜', 'date', { type: 'date', value: l?.date || todayStr(), req: 1 }),
+    read: d => (isFinite(+d.value) && d.value !== '' ? { value: +d.value, date: d.date } : null),
+  },
   weight: {
     key: 'logs', title: '수치 기록',
     form: (g, l) => NUM(`현재 값 (${esc(g.unit)})`, 'value', { value: l?.value ?? weightNow(g), req: 1 }) + F('날짜', 'date', { type: 'date', value: l?.date || todayStr(), req: 1 }),
@@ -744,6 +955,8 @@ function typeFields(type, g = {}) {
   switch (type) {
     case 'books': return NUM('올해 목표 권수', 'target', { value: g.target ?? 24, req: 1, min: 1, im: 'numeric' });
     case 'count': return `<div class="field-row">${NUM('목표 수량', 'target', { value: g.target, req: 1, min: 0.1 })}${F('단위', 'unit', { value: g.unit, req: 1, ph: '회, 일, 권…', len: 6 })}</div>${NUM('빠른 기록 단위', 'step', { value: g.step ?? 1, req: 1, min: 0.1 })}<p class="hint">"+버튼" 한 번에 기록되는 양이에요</p>`;
+    case 'body': return `<div class="field-row">${NUM('목표 운동 횟수', 'target', { value: g.target, req: 1, min: 1 })}${F('단위', 'unit', { value: g.unit ?? '회', req: 1, ph: '회, 일…', len: 6 })}</div>
+      <div class="field-row">${F('측정할 항목 (선택)', 'mname', { value: g.metric?.name, ph: '허리둘레, 체중…', len: 10 })}${F('단위', 'munit', { value: g.metric?.unit, ph: 'cm, kg…', len: 6 })}</div><p class="hint">측정 항목을 적으면 값의 변화를 그래프로 볼 수 있어요. 비워 두면 운동 횟수와 사진만 기록해요.</p>`;
     case 'weight': return `<div class="field-row">${NUM('시작 값', 'start', { value: g.start, req: 1 })}${NUM('목표 값', 'target', { value: g.target, req: 1 })}</div>${F('단위', 'unit', { value: g.unit, req: 1, ph: 'kg', len: 6 })}`;
     case 'milestone': return g.id ? '' : TA('할 일 목록 (한 줄에 하나씩)', 'items', { value: (g.items || []).join('\n'), rows: 5, ph: '예)\n자료 모으기\n초안 작성\n최종 제출' });
     case 'running': return g.id ? '' : '<p class="hint">상반기 하프 · 하반기 풀마라톤 목표가 기본으로 들어가요. 대회명·거리는 나중에 바꿀 수 있어요.</p>';
@@ -755,6 +968,7 @@ function readTypeFields(type, d) {
   switch (type) {
     case 'books': return { target: Math.max(1, Math.round(+d.target)) };
     case 'count': return { target: +d.target, unit: d.unit.trim(), step: +d.step || 1 };
+    case 'body': return { target: +d.target, unit: d.unit.trim(), step: 1, metric: d.mname.trim() ? { name: d.mname.trim(), unit: (d.munit || '').trim() } : null };
     case 'weight': return { start: +d.start, target: +d.target, unit: d.unit.trim() };
   }
   return {};
@@ -763,13 +977,66 @@ function addGoalSheet() {
   const taken = new Set(yearGoals().map(g => g.title));
   openSheet({
     title: '어떤 목표를 세울까요?', submit: null,
-    body: TEMPLATES.map(c => `<div class="tpl-cat">${c.cat}</div><div class="tpl-grid">${c.list.map(t => `<button type="button" class="tpl ${c.cat.startsWith('⭐') ? 'mine' : ''}" data-tpl="${TEMPLATES.indexOf(c)}:${c.list.indexOf(t)}"><span class="e">${t.emoji}</span><b>${t.title}</b><small>${t.desc}${taken.has(t.title) ? ' · 이미 있음' : ''}</small></button>`).join('')}</div>`).join(''),
-    onMount: f => f.querySelectorAll('[data-tpl]').forEach(b => b.addEventListener('click', () => {
-      const [ci, ti] = b.dataset.tpl.split(':').map(Number);
-      newGoalSheet(TEMPLATES[ci].list[ti]);
-    })),
+    body: `<label class="field" style="margin-top:4px"><span class="sr">목표 검색</span><input type="search" data-q placeholder="🔍 목표 검색 (예: 복근, 저축, 영어)" enterkeyhint="search"></label>
+      <button type="button" class="custom-row" data-custom><span class="e">✏️</span><div><b>나만의 목표 직접 만들기</b><small>이름·아이콘·유형을 자유롭게 정해요</small></div><span class="chev">›</span></button>
+      <div data-nomatch hidden><p class="hint" style="margin:14px 0 8px" data-nomsg></p><button type="button" class="btn primary lg" data-custom-q></button></div>
+      <div data-cats>${TEMPLATES.map((c, ci) => `<section data-cat><div class="tpl-cat">${c.cat}</div><div class="tpl-grid">${c.list.map((t, ti) => `<button type="button" class="tpl ${c.cat.startsWith('⭐') ? 'mine' : ''}" data-tpl="${ci}:${ti}" data-s="${esc((t.title + ' ' + t.desc + ' ' + c.cat).toLowerCase())}"><span class="e">${t.emoji}</span><b>${t.title}</b><small>${t.desc}${taken.has(t.title) ? ' · 이미 있음' : ''}</small></button>`).join('')}</div></section>`).join('')}</div>`,
+    onMount: f => {
+      f.querySelectorAll('[data-tpl]').forEach(b => b.addEventListener('click', () => {
+        const [ci, ti] = b.dataset.tpl.split(':').map(Number);
+        newGoalSheet(TEMPLATES[ci].list[ti]);
+      }));
+      f.querySelector('[data-custom]').addEventListener('click', () => customGoalSheet());
+      const q = f.querySelector('[data-q]'), nm = f.querySelector('[data-nomatch]'), cq = f.querySelector('[data-custom-q]');
+      q.addEventListener('input', () => {
+        const k = q.value.trim().toLowerCase();
+        let any = 0;
+        f.querySelectorAll('[data-cat]').forEach(sec => {
+          let n = 0;
+          sec.querySelectorAll('[data-tpl]').forEach(b => { const ok = !k || b.dataset.s.includes(k); b.hidden = !ok; n += ok; });
+          sec.hidden = !n; any += n;
+        });
+        nm.hidden = !(k && !any);
+        if (k && !any) { f.querySelector('[data-nomsg]').textContent = `"${q.value.trim()}"에 맞는 목표가 없어요.`; cq.textContent = `✏️ "${q.value.trim()}" 목표 직접 만들기`; }
+      });
+      cq.addEventListener('click', () => customGoalSheet({ title: q.value.trim() }));
+    },
   });
 }
+// 템플릿에 없는 목표를 자유롭게 만든다: 이름·아이콘·유형을 직접 고른다
+function customGoalSheet(pre = {}) {
+  let cur = pre.type || 'count', emoji = pre.emoji || '🎯';
+  openSheet({
+    title: '나만의 목표 만들기',
+    body: `<div class="field-row"><div style="flex:none;width:84px">${F('아이콘', 'emoji', { value: emoji, req: 1, len: 12 })}</div>${F('목표 이름', 'title', { value: pre.title, req: 1, ph: '예) 매일 물 2L 마시기', len: 30 })}</div>
+      <div class="pick" style="margin-top:10px">${EMOJI_QUICK.map(e => `<button type="button" data-e="${e}" aria-label="${e}">${e}</button>`).join('')}</div>
+      <div class="field"><span>어떤 방식으로 관리할까요?</span><div class="type-list">${CUSTOM_TYPES.map(t => `<button type="button" data-type="${t.type}"><b>${t.label}</b><small>${t.desc}</small></button>`).join('')}</div></div>
+      <div data-fields></div>`,
+    submit: '목표 만들기',
+    onMount: f => {
+      const box = f.querySelector('[data-fields]');
+      const setType = t => {
+        cur = t;
+        f.querySelectorAll('[data-type]').forEach(b => b.classList.toggle('on', b.dataset.type === t));
+        const def = CUSTOM_TYPES.find(x => x.type === t).defaults;
+        box.innerHTML = typeFields(t, { ...def, items: [] });
+      };
+      f.querySelectorAll('[data-type]').forEach(b => b.addEventListener('click', () => setType(b.dataset.type)));
+      f.querySelectorAll('[data-e]').forEach(b => b.addEventListener('click', () => { f.elements.emoji.value = b.dataset.e; }));
+      setType(cur);
+    },
+    onSubmit: d => {
+      if (!d.title.trim()) { toast('목표 이름을 입력해 주세요'); return false; }
+      const def = CUSTOM_TYPES.find(x => x.type === cur).defaults;
+      const base = { type: cur, title: d.title.trim(), emoji: d.emoji.trim() || '🎯', color: S.goals.length % COLORS.length, ...def };
+      const g = makeGoal(base, readTypeFields(cur, d));
+      if (!validNewGoal(g)) { toast('목표 수치를 확인해 주세요'); return false; }
+      if (cur === 'milestone') g.items = (d.items || '').split('\n').map(s => s.trim()).filter(Boolean).map(text => ({ id: uid(), text, done: false }));
+      S.goals.push(g); homeFilter = 'all'; commit(g); toast('목표를 추가했어요 🎯');
+    },
+  });
+}
+const validNewGoal = g => !((g.type === 'weight' && (g.start === g.target || isNaN(g.start) || isNaN(g.target))) || ((g.type === 'count' || g.type === 'body') && !(g.target > 0)));
 function newGoalSheet(t) {
   openSheet({
     title: '목표 설정',
@@ -780,7 +1047,7 @@ function newGoalSheet(t) {
       const base = { ...t, title: d.title.trim(), emoji: d.emoji.trim() || t.emoji };
       const g = makeGoal(base, readTypeFields(t.type, d));
       if (t.type === 'milestone') g.items = (d.items || '').split('\n').map(s => s.trim()).filter(Boolean).map(text => ({ id: uid(), text, done: false }));
-      if ((t.type === 'weight' && g.start === g.target) || (t.type === 'count' && !(g.target > 0))) { toast('시작 값과 목표 값을 확인해 주세요'); return false; }
+      if (!validNewGoal(g)) { toast('목표 수치를 확인해 주세요'); return false; }
       S.goals.push(g);
       homeFilter = 'all';
       commit(g);
@@ -803,8 +1070,17 @@ function editGoalSheet(g) {
 
 /* ---------- 백업 ---------- */
 function backupJSON() { return JSON.stringify({ app: 'achievements', exportedAt: new Date().toISOString(), data: S }, null, 2); }
+const blobToDataURL = b => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(b); });
+// 사진까지 포함한 전체 백업 (사진은 base64 로 담는다)
+async function backupWithPhotos() {
+  const all = await DB.all(), photos = {};
+  for (const [k, b] of Object.entries(all)) photos[k] = await blobToDataURL(b);
+  return JSON.stringify({ app: 'achievements', exportedAt: new Date().toISOString(), data: S, photos });
+}
 async function exportBackup() {
-  const name = `achievements-${todayStr()}.json`, json = backupJSON();
+  const name = `achievements-${todayStr()}.json`;
+  let json;
+  try { json = await backupWithPhotos(); } catch (e) { json = backupJSON(); toast('사진을 담지 못해 기록만 백업해요'); }
   const file = new File([json], name, { type: 'application/json' });
   try {
     if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: '성취 백업' }); return; }
@@ -818,7 +1094,12 @@ function applyImport(text) {
   try {
     const o = JSON.parse(text), d = o.data || o;
     if (!d || !Array.isArray(d.goals)) throw new Error('형식 오류');
-    confirmBox('백업 가져오기', `현재 데이터를 지우고 목표 ${d.goals.length}개를 복원할까요?`, '복원하기', () => {
+    const np = o.photos ? Object.keys(o.photos).filter(k => !k.endsWith(':t')).length : 0;
+    confirmBox('백업 가져오기', `현재 데이터를 지우고 목표 ${d.goals.length}개${np ? `와 사진 ${np}장` : ''}을 복원할까요?`, '복원하기', async () => {
+      try {
+        await DB.clear(); Object.values(urlCache).forEach(p => p.then(u => u && URL.revokeObjectURL(u))); for (const k in urlCache) delete urlCache[k];
+        for (const [k, url] of Object.entries(o.photos || {})) await DB.put(k, await (await fetch(url)).blob());
+      } catch (e) { toast('사진 복원 중 문제가 있었어요'); }
       S = { v: 1, year: d.year || YEAR_NOW, goals: d.goals, hideInstall: !!d.hideInstall }; save(); render(); toast('복원했어요');
     });
   } catch (e) { toast('올바른 백업 데이터가 아니에요'); }
@@ -862,9 +1143,13 @@ const ACT = {
     const items = [{ icon: '✏️', label: '목표 수정', fn: () => editGoalSheet(g) }];
     if (g.forceDone) items.push({ icon: '↩️', label: '직접 달성 처리 취소', fn: () => { g.forceDone = false; commit(g); } });
     else if (!g.doneAt) items.push({ icon: '🏆', label: '지금 바로 달성 처리', fn: () => { g.forceDone = true; commit(g); } });
-    items.push({ icon: '🗑️', label: '목표 삭제', danger: true, fn: () => confirmBox('목표 삭제', `"${g.title}" 목표와 모든 기록이 삭제돼요.`, '삭제', () => { S.goals = S.goals.filter(x => x.id !== g.id); save(); location.replace('#/'); toast('삭제했어요'); render(); }) });
+    items.push({ icon: '🗑️', label: '목표 삭제', danger: true, fn: () => confirmBox('목표 삭제', `"${g.title}" 목표와 모든 기록이 삭제돼요.`, '삭제', () => { photosOf(g).forEach(p => dropPhoto(p.id)); S.goals = S.goals.filter(x => x.id !== g.id); save(); location.replace('#/'); toast('삭제했어요'); render(); }) });
     menuSheet(g.title, items);
   },
+  /* 사진 */
+  'photo-add': ({ id }) => photoAddSheet(id),
+  'photo-view': ({ id, p }) => photoViewSheet(id, p),
+  'photo-compare': ({ id }) => photoCompareSheet(id),
   /* 책 */
   'book-add': ({ id }) => bookSheet(id),
   'book-edit': ({ id, b }) => bookSheet(id, b),
@@ -890,7 +1175,7 @@ const ACT = {
   export: exportBackup,
   copy: () => { const t = backupJSON(); (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(() => toast('백업 내용을 복사했어요')).catch(() => toast('복사에 실패했어요. 파일 내보내기를 써 주세요')); },
   import: importSheet,
-  reset: () => confirmBox('모든 데이터 지우기', '목표와 기록이 모두 삭제되고 되돌릴 수 없어요.\n백업을 먼저 해두셨나요?', '모두 삭제', () => { S = { v: 1, year: YEAR_NOW, goals: [], hideInstall: S.hideInstall }; save(); location.replace('#/'); render(); toast('초기화했어요'); }),
+  reset: () => confirmBox('모든 데이터 지우기', '목표와 기록이 모두 삭제되고 되돌릴 수 없어요.\n백업을 먼저 해두셨나요?', '모두 삭제', () => { DB.clear().catch(() => { }); for (const k in urlCache) delete urlCache[k]; S = { v: 1, year: YEAR_NOW, goals: [], hideInstall: S.hideInstall }; save(); location.replace('#/'); render(); toast('초기화했어요'); }),
 };
 document.addEventListener('click', e => {
   const t = e.target.closest('[data-act]');
@@ -920,6 +1205,7 @@ function render() {
   tb.innerHTML = TABS.map(([k, l, i]) => `<a class="tab ${k === r ? 'on' : ''}" href="#/${k}" aria-current="${k === r}" style="text-decoration:none"><span class="ico">${i}</span>${l}</a>`).join('');
   if (keep) window.scrollTo(0, y); else window.scrollTo(0, r === 'g' ? 0 : (scrollMem[key] || 0));
   lastKey = key;
+  hydratePhotos($('#view'));
 }
 window.addEventListener('hashchange', () => { if (lastKey) scrollMem[lastKey] = window.scrollY; render(); });
 

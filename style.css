@@ -344,6 +344,59 @@ button.row-item:active { background: var(--fill); }
 .check-item { padding: 0; }
 .tx { color: var(--text); }
 
+/* ---------- 직접 만들기 / 검색 ---------- */
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+.field input[type="search"] { -webkit-appearance: none; appearance: none; }
+.custom-row { display: flex; align-items: center; gap: 14px; width: 100%; margin-top: 14px; padding: 16px; border-radius: 18px; background: var(--blue); color: #fff; }
+.custom-row:active { filter: brightness(.93); }
+.custom-row .e { font-size: 26px; }
+.custom-row b { display: block; font-size: 16px; }
+.custom-row small { display: block; font-size: 13px; opacity: .85; margin-top: 1px; }
+.custom-row > div { flex: 1; }
+.custom-row .chev { font-size: 22px; opacity: .8; }
+[hidden] { display: none !important; }
+.type-list { display: grid; gap: 8px; }
+.type-list button { padding: 13px 16px; border-radius: 14px; background: var(--fill); text-align: left; box-shadow: inset 0 0 0 2px transparent; }
+.type-list button.on { background: var(--blue-weak); box-shadow: inset 0 0 0 2px var(--blue); }
+.type-list b { display: block; font-size: 15px; }
+.type-list small { display: block; font-size: 12px; color: var(--text3); margin-top: 2px; }
+
+/* ---------- 변화 사진 ---------- */
+.ba { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.ba-cell { position: relative; aspect-ratio: 3 / 4; border-radius: 16px; overflow: hidden; background: var(--fill); display: block; }
+.ba-cell img, .ph img, .viewer img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ba-cell .tag, .cmp .tag { position: absolute; left: 8px; bottom: 8px; padding: 4px 9px; border-radius: 99px; background: rgba(0, 0, 0, .58); color: #fff; font-size: 11px; font-weight: 800; letter-spacing: 0; }
+.ba-cell .tag.now { background: var(--blue); }
+.ba-foot { display: flex; align-items: center; gap: 6px; margin-top: 14px; font-size: 15px; color: var(--text2); }
+.ba-foot b { font-size: 20px; color: var(--text); }
+.photo-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.ph { position: relative; aspect-ratio: 3 / 4; border-radius: 14px; overflow: hidden; background: var(--fill); display: block; }
+.ph:active { transform: scale(.97); }
+.ph span { position: absolute; left: 0; right: 0; bottom: 0; padding: 16px 8px 6px; background: linear-gradient(transparent, rgba(0, 0, 0, .6)); color: #fff; font-size: 11px; font-weight: 700; }
+.ph i { position: absolute; top: 6px; right: 6px; font-style: normal; font-size: 12px; }
+.ph.add { display: grid; place-items: center; background: var(--card); box-shadow: inset 0 0 0 2px var(--line); color: var(--text3); }
+.ph.add b { font-size: 34px; font-weight: 400; }
+.drop { display: flex; flex-direction: column; align-items: center; gap: 4px; width: 100%; padding: 26px 16px 20px; margin-top: 8px; border-radius: 18px; background: var(--blue-weak); text-align: center; border: 2px dashed var(--blue); }
+.drop .big { font-size: 34px; }
+.drop b { color: var(--blue); font-size: 16px; }
+.drop small { color: var(--text3); font-size: 13px; }
+.prev { display: flex; gap: 6px; margin-top: 10px; }
+.prev img { width: 56px; height: 72px; object-fit: cover; border-radius: 10px; }
+.prev em { align-self: center; font-style: normal; font-weight: 700; color: var(--blue); }
+.viewer { border-radius: 18px; overflow: hidden; background: var(--fill); aspect-ratio: 3 / 4; max-height: 60dvh; margin: 6px auto 0; }
+.viewer img { object-fit: contain; }
+
+.cmp-sel select { font-size: 14px; padding: 14px 10px; text-overflow: ellipsis; }
+/* 전후 비교 슬라이더 */
+.cmp { position: relative; aspect-ratio: 3 / 4; max-height: 62dvh; margin: 6px auto 0; border-radius: 18px; overflow: hidden; background: var(--fill); user-select: none; -webkit-user-select: none; }
+.cmp img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.cmp .top { position: absolute; inset: 0; clip-path: inset(0 50% 0 0); }
+.cmp .tag.l { left: 10px; top: 10px; bottom: auto; }
+.cmp .tag.r { right: 10px; left: auto; top: 10px; bottom: auto; background: var(--blue); }
+.cmp .line { position: absolute; top: 0; bottom: 0; left: 50%; width: 3px; margin-left: -1.5px; background: #fff; box-shadow: 0 0 8px rgba(0, 0, 0, .45); pointer-events: none; }
+.cmp .line i { position: absolute; top: 50%; left: 50%; width: 38px; height: 38px; margin: -19px 0 0 -19px; border-radius: 50%; background: #fff; color: var(--blue); display: grid; place-items: center; font-style: normal; font-weight: 800; box-shadow: 0 2px 10px rgba(0, 0, 0, .35); }
+.cmp input[type="range"] { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize; -webkit-appearance: none; appearance: none; }
+
 @media (prefers-reduced-motion: reduce) {
   .achieved::after, .cel-card .big { animation: none; }
   .bar > i, .sheet { transition: none; }
